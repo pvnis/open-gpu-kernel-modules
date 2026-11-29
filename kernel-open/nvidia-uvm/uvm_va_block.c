@@ -175,6 +175,7 @@ void uvm_va_block_retry_init(uvm_va_block_retry_t *retry)
     uvm_tracker_init(&retry->tracker);
     INIT_LIST_HEAD(&retry->used_chunks);
     INIT_LIST_HEAD(&retry->free_chunks);
+    retry->gmem_ceiling_giveup = false;
 }
 
 static uvm_va_block_cpu_node_state_t *block_node_state_get(uvm_va_block_t *block, int nid)
@@ -1952,6 +1953,48 @@ static NV_STATUS block_alloc_gpu_chunk(uvm_va_block_t *block,
     gpu_chunk = block_retry_get_free_chunk(retry, gpu, size);
     if (!gpu_chunk) {
         uvm_va_block_test_t *block_test = uvm_va_block_get_test(block);
+        uvm_va_space_t *va_space = uvm_va_block_get_va_space_maybe_dead(block);
+
+        // gVisor gmem hard ceiling: if this tenant is over its device-resident cap
+        // ("gmem.limit.high"), evict one of its own chunks before granting it a new
+        // one, so its residency stays at the cap even when the device has free
+        // memory -- the background drain alone is outrun by a tenant touching at
+        // device speed. Peek for a victim while still holding block->lock (that
+        // block->lock -> pmm->lock order is what the normal allocation below uses);
+        // only if one exists do we drop block->lock to evict it, and then we ALWAYS
+        // return NV_ERR_MORE_PROCESSING_REQUIRED since block state is now stale. If
+        // there is no evictable own chunk, block->lock is never dropped and we fall
+        // through to a normal allocation.
+        if (!retry->gmem_ceiling_giveup && va_space && uvm_gmem_over_budget(va_space)) {
+            uvm_gpu_root_chunk_t *victim = uvm_pmm_gpu_mark_over_budget_victim(&gpu->pmm, va_space);
+
+            if (victim) {
+                uvm_mutex_unlock(&block->lock);
+
+                status = uvm_pmm_gpu_evict_marked_root_chunk(&gpu->pmm, victim);
+                if (status == NV_OK) {
+                    // The evicted chunk is back in PMA; allocate without further
+                    // eviction (FLAGS_NONE), so we never evict a NEIGHBOUR if the
+                    // freed chunk was raced away -- a lost race just retries.
+                    status = uvm_pmm_gpu_alloc_user(&gpu->pmm, 1, size, UVM_PMM_ALLOC_FLAGS_NONE, &gpu_chunk, &retry->tracker);
+                    if (status == NV_OK)
+                        block_retry_add_free_chunk(retry, gpu_chunk);
+                    if (status == NV_OK || status == NV_ERR_NO_MEMORY)
+                        status = NV_ERR_MORE_PROCESSING_REQUIRED;
+                }
+                else {
+                    // Eviction failed (e.g. the victim's pages were in use). Stop
+                    // trying the ceiling for the rest of this operation so we do
+                    // not spin; the background drain remains the backstop.
+                    retry->gmem_ceiling_giveup = true;
+                    status = NV_ERR_MORE_PROCESSING_REQUIRED;
+                }
+
+                uvm_mutex_lock(&block->lock);
+                return status;
+            }
+        }
+
         if (block_test && block_test->user_pages_allocation_retry_force_count > 0) {
             // Force eviction by pretending the allocation failed with no memory
             --block_test->user_pages_allocation_retry_force_count;

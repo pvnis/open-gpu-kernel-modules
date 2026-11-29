@@ -601,6 +601,15 @@ struct uvm_va_block_retry_struct
     // can contain chunks from multiple GPUs. All the used chunks are unpinned
     // when the operation is finished with uvm_va_block_retry_deinit().
     struct list_head used_chunks;
+
+    // gVisor GPU memory overcommit hard ceiling: set once the over-budget
+    // allocation path has tried and FAILED to evict one of the tenant's own
+    // chunks (e.g. the victim's pages were in use). While set, the ceiling branch
+    // is skipped for the rest of this operation, so a persistent eviction failure
+    // degrades to a normal allocation instead of spinning on retries; the
+    // background drain remains the backstop. A successful eviction does not set
+    // it, so the ceiling keeps pinning residency per chunk across retries.
+    bool gmem_ceiling_giveup;
 };
 
 // Module load/exit

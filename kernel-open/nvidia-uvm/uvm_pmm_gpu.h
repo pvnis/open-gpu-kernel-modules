@@ -465,6 +465,16 @@ NV_STATUS uvm_pmm_gpu_alloc_user(uvm_pmm_gpu_t *pmm,
                                  uvm_gpu_chunk_t **chunks,
                                  uvm_tracker_t *out_tracker);
 
+// gVisor GPU memory overcommit, hard ceiling ("gmem.limit.high"): the user-chunk
+// allocation path holds an over-budget tenant at its device-resident cap even when
+// the device has free memory, by evicting one of the tenant's own chunks before
+// granting it a new one. Two steps so the va_block lock can be dropped for the
+// eviction: mark picks and pins a victim (safe to call under a va_block lock),
+// then the caller drops the lock and calls evict_marked. mark returns NULL if the
+// tenant has no evictable root chunk, in which case the caller allocates normally.
+uvm_gpu_root_chunk_t *uvm_pmm_gpu_mark_over_budget_victim(uvm_pmm_gpu_t *pmm, uvm_va_space_t *va_space);
+NV_STATUS uvm_pmm_gpu_evict_marked_root_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_root_chunk_t *root_chunk);
+
 // Kernel memory allocator.
 //
 // See uvm_pmm_gpu_alloc_user documentation for details on the behavior of this

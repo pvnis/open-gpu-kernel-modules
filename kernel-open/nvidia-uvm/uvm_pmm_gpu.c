@@ -1559,6 +1559,38 @@ static uvm_gpu_chunk_t *get_over_budget_allocated_chunk(uvm_pmm_gpu_t *pmm)
     return NULL;
 }
 
+// gVisor GPU memory overcommit: find the oldest allocated root chunk owned by the
+// requesting tenant (target_va_space, or any va_space sharing its gmem group --
+// one sandbox's processes each open their own va_space but share one group and
+// one cap). Unlike get_over_budget_allocated_chunk, which picks any over-budget
+// tenant for the background global-pressure drain, this restricts the victim to
+// the requesting tenant, so when an over-budget tenant allocates a new chunk the
+// allocation path evicts one of THAT tenant's own chunks first (hard ceiling: a
+// tenant pages its own pages, never another's). The group test matches
+// uvm_gmem_over_budget's accounting. Caller holds list_lock.
+static uvm_gpu_chunk_t *get_group_allocated_chunk(uvm_pmm_gpu_t *pmm, uvm_va_space_t *target)
+{
+    uvm_pmm_alloc_list_t alloc_list;
+
+    uvm_assert_spinlock_locked(&pmm->list_lock);
+
+    for (alloc_list = 0; alloc_list < UVM_PMM_ALLOC_LIST_COUNT; alloc_list++) {
+        uvm_gpu_chunk_t *chunk;
+
+        list_for_each_entry(chunk, &pmm->root_chunks.alloc_list[alloc_list], list) {
+            uvm_va_space_t *vs;
+
+            if (!chunk->va_block)
+                continue;
+            vs = uvm_va_block_get_va_space_maybe_dead(chunk->va_block);
+            if (vs && (vs == target || (target->gmem_group && vs->gmem_group == target->gmem_group)))
+                return chunk;
+        }
+    }
+
+    return NULL;
+}
+
 // gVisor GPU memory overcommit: find the first allocated root chunk that can be
 // evicted without pushing a tenant below its protected floor ("gmem.limit.low"),
 // scanning oldest-first like get_first_allocated_chunk but skipping chunks whose
@@ -3101,6 +3133,50 @@ static void process_lazy_free_entry(void *args)
 // get_over_budget_allocated_chunk / uvm_gmem_over_budget), so tenants within
 // their share are never touched. Returns the number of chunks evicted. Mirrors
 // pick_and_evict_root_chunk's locking (pmm->lock held; the pick takes list_lock).
+// gVisor GPU memory overcommit, hard-ceiling eviction, step 1 of 2: pick and pin
+// (chunk_start_eviction) one root chunk owned by va_space's tenant, returning it,
+// or NULL if the tenant has no evictable root chunk right now. Takes pmm->lock and
+// list_lock internally, so it is safe to call while holding a va_block lock (the
+// same block->lock -> pmm->lock order the normal FLAGS_NONE allocation uses). The
+// caller must then drop its block lock and pass the returned chunk to
+// uvm_pmm_gpu_evict_marked_root_chunk; pinning it here keeps it off the alloc
+// lists so no other path can pick it in between.
+uvm_gpu_root_chunk_t *uvm_pmm_gpu_mark_over_budget_victim(uvm_pmm_gpu_t *pmm, uvm_va_space_t *va_space)
+{
+    uvm_gpu_chunk_t *chunk;
+    uvm_gpu_root_chunk_t *root_chunk = NULL;
+
+    uvm_mutex_lock(&pmm->lock);
+    uvm_spin_lock(&pmm->list_lock);
+    chunk = get_group_allocated_chunk(pmm, va_space);
+    if (chunk) {
+        chunk_start_eviction(pmm, chunk);
+        root_chunk = root_chunk_from_chunk(pmm, chunk);
+    }
+    uvm_spin_unlock(&pmm->list_lock);
+    uvm_mutex_unlock(&pmm->lock);
+
+    return root_chunk;
+}
+
+// Hard-ceiling eviction, step 2 of 2: evict the root chunk marked by
+// uvm_pmm_gpu_mark_over_budget_victim to host and return it to PMA, so the
+// tenant's device residency stays flat at its cap. Must be called with no
+// va_block lock held (eviction takes other blocks' locks). On eviction failure
+// evict_root_chunk's own error path unpins the chunk, so this does not free it.
+NV_STATUS uvm_pmm_gpu_evict_marked_root_chunk(uvm_pmm_gpu_t *pmm, uvm_gpu_root_chunk_t *root_chunk)
+{
+    NV_STATUS status;
+
+    uvm_mutex_lock(&pmm->lock);
+    status = evict_root_chunk(pmm, root_chunk, PMM_CONTEXT_DEFAULT);
+    if (status == NV_OK)
+        free_root_chunk(pmm, root_chunk, FREE_ROOT_CHUNK_MODE_DEFAULT);
+    uvm_mutex_unlock(&pmm->lock);
+
+    return status;
+}
+
 // gVisor GPU memory overcommit: the background evictor thread parameters. It
 // wakes at a fixed interval and drains any over-budget tenant group down to its
 // cap. When nothing is over budget the drain is a cheap no-op, so the thread is
