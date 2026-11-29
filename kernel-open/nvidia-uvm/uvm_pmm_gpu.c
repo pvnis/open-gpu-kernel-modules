@@ -3101,16 +3101,40 @@ static void process_lazy_free_entry(void *args)
 // get_over_budget_allocated_chunk / uvm_gmem_over_budget), so tenants within
 // their share are never touched. Returns the number of chunks evicted. Mirrors
 // pick_and_evict_root_chunk's locking (pmm->lock held; the pick takes list_lock).
+// gVisor GPU memory overcommit: the background evictor thread parameters. It
+// wakes at a fixed interval and drains any over-budget tenant group down to its
+// cap. When nothing is over budget the drain is a cheap no-op, so the thread is
+// idle-cheap. MAX_PER_WAKE also bounds the pipelined drain batch below.
+#define GMEM_EVICTOR_INTERVAL_MS 4
+#define GMEM_EVICTOR_MAX_PER_WAKE 16u
+
 static NvU32 gmem_drain_over_budget(uvm_pmm_gpu_t *pmm, NvU32 max_evict)
 {
-    NvU32 evicted = 0;
+    // Evict in two phases so the per-chunk GPU->host copies pipeline on the copy
+    // engine instead of running one 2 MB round-trip at a time. evict_root_chunk
+    // issues a chunk's copy but does not wait for it; the blocking wait lives in
+    // free_root_chunk. The original loop did evict->free per chunk, so each 2 MB
+    // copy was waited on before the next was even issued -- serialized, ~20 MiB/s.
+    // Here phase 1 issues the copies for a batch of over-budget root chunks, then
+    // phase 2 frees them, so free_root_chunk's per-chunk wait absorbs the latency
+    // of copies already overlapping on the engine rather than serializing each.
+    //
+    // evict_root_chunk decrements the tenant's residency as it goes, so the
+    // over-budget pick stops the batch at the cap exactly as the serial loop did;
+    // only the free (and thus the copy-complete wait) is deferred.
+    uvm_gpu_root_chunk_t *batch[GMEM_EVICTOR_MAX_PER_WAKE];
+    NvU32 n = 0, i;
+
+    if (max_evict > GMEM_EVICTOR_MAX_PER_WAKE)
+        max_evict = GMEM_EVICTOR_MAX_PER_WAKE;
 
     uvm_mutex_lock(&pmm->lock);
 
-    while (evicted < max_evict) {
+    // Phase 1: pick over-budget root chunks and issue their GPU->host copies,
+    // without waiting for any to complete.
+    while (n < max_evict) {
         uvm_gpu_chunk_t *chunk;
         uvm_gpu_root_chunk_t *root_chunk;
-        NV_STATUS status;
 
         uvm_spin_lock(&pmm->list_lock);
         chunk = get_over_budget_allocated_chunk(pmm);
@@ -3122,25 +3146,20 @@ static NvU32 gmem_drain_over_budget(uvm_pmm_gpu_t *pmm, NvU32 max_evict)
             break;
 
         root_chunk = root_chunk_from_chunk(pmm, chunk);
-        status = evict_root_chunk(pmm, root_chunk, PMM_CONTEXT_DEFAULT);
-        if (status != NV_OK)
+        if (evict_root_chunk(pmm, root_chunk, PMM_CONTEXT_DEFAULT) != NV_OK)
             break;
 
-        // Return the drained device memory to PMA so it is free for tenants
-        // within their share.
-        free_root_chunk(pmm, root_chunk, FREE_ROOT_CHUNK_MODE_DEFAULT);
-        evicted++;
+        batch[n++] = root_chunk;
     }
 
-    uvm_mutex_unlock(&pmm->lock);
-    return evicted;
-}
+    // Phase 2: return the drained device memory to PMA so it is free for tenants
+    // within their share. The copies issued above overlap while these waits drain.
+    for (i = 0; i < n; i++)
+        free_root_chunk(pmm, batch[i], FREE_ROOT_CHUNK_MODE_DEFAULT);
 
-// gVisor GPU memory overcommit: the background evictor thread. Wakes at a fixed
-// interval and drains any over-budget tenant group down to its cap. When nothing
-// is over budget the drain is a cheap no-op, so the thread is idle-cheap.
-#define GMEM_EVICTOR_INTERVAL_MS 4
-#define GMEM_EVICTOR_MAX_PER_WAKE 16u
+    uvm_mutex_unlock(&pmm->lock);
+    return n;
+}
 
 static int gmem_evictor_thread(void *arg)
 {
