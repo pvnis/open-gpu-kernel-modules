@@ -269,6 +269,7 @@ NV_STATUS uvm_va_space_create(struct address_space *mapping, uvm_va_space_t **va
     atomic64_set(&va_space->gmem_resident_bytes, 0);
     atomic64_set(&va_space->gmem_limit_bytes, 0);
     atomic64_set(&va_space->gmem_evicted_bytes, 0);
+    atomic64_set(&va_space->gmem_floor_bytes, 0);
 
     bitmap_zero(va_space->enabled_peers, UVM_MAX_UNIQUE_GPU_PAIRS);
 
@@ -2157,6 +2158,9 @@ struct gmem_group_struct
     NvU64 id;
     atomic64_t resident;
     atomic64_t limit;
+    // Protected device-resident floor ("gmem.limit.low"): a tenant at/below it is
+    // evicted only as a last resort. 0 = no floor.
+    atomic64_t floor;
     // Cumulative bytes evicted GPU->host for this tenant. Monotonic; the Sentry
     // samples it as a rate to detect a thrashing oversubscriber (resident pinned
     // at the cap while this keeps climbing).
@@ -2184,6 +2188,7 @@ static gmem_group_t *gmem_group_lookup(NvU64 id)
         group->id = id;
         atomic64_set(&group->resident, 0);
         atomic64_set(&group->limit, 0);
+        atomic64_set(&group->floor, 0);
         atomic64_set(&group->evicted, 0);
         list_add(&group->list, &g_gmem_groups);
     }
@@ -2230,6 +2235,23 @@ bool uvm_gmem_over_budget(uvm_va_space_t *va_space)
     return limit > 0 && resident > limit;
 }
 
+bool uvm_gmem_below_floor(uvm_va_space_t *va_space)
+{
+    gmem_group_t *group = va_space->gmem_group;
+    NvS64 floor, resident;
+
+    if (group) {
+        floor = atomic64_read(&group->floor);
+        resident = atomic64_read(&group->resident);
+    }
+    else {
+        floor = atomic64_read(&va_space->gmem_floor_bytes);
+        resident = atomic64_read(&va_space->gmem_resident_bytes);
+    }
+
+    return floor > 0 && resident <= floor;
+}
+
 // gVisor GPU memory overcommit: set the device-resident cap ("gmem") for this
 // va_space's tenant and report the tenant's current device-resident bytes. When
 // params->group is non-zero the va_space joins that tenant group, so all the
@@ -2240,17 +2262,26 @@ NV_STATUS uvm_api_set_gmem_limit(UVM_SET_GMEM_LIMIT_PARAMS *params, struct file 
 {
     uvm_va_space_t *va_space = uvm_va_space_get(filp);
 
+    // A non-zero floor above the cap would leave a tenant simultaneously over its
+    // cap and below its floor, which the over-budget evictor (gmem_drain_over_budget)
+    // would then drain straight through the floor. Reject it so a set floor can
+    // never exceed a set cap; a floor with no cap (limit 0) is allowed.
+    if (params->limit != 0 && params->floor > params->limit)
+        return NV_ERR_INVALID_ARGUMENT;
+
     if (params->group != 0) {
         gmem_group_t *group = gmem_group_lookup(params->group);
         if (!group)
             return NV_ERR_NO_MEMORY;
         va_space->gmem_group = group;
         atomic64_set(&group->limit, (long long)params->limit);
+        atomic64_set(&group->floor, (long long)params->floor);
         params->residentBytes = (NvU64)atomic64_read(&group->resident);
         params->evictedBytes = (NvU64)atomic64_read(&group->evicted);
     }
     else {
         atomic64_set(&va_space->gmem_limit_bytes, (long long)params->limit);
+        atomic64_set(&va_space->gmem_floor_bytes, (long long)params->floor);
         params->residentBytes = (NvU64)atomic64_read(&va_space->gmem_resident_bytes);
         params->evictedBytes = (NvU64)atomic64_read(&va_space->gmem_evicted_bytes);
     }

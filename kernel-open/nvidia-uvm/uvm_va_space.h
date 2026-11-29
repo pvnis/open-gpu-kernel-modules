@@ -203,6 +203,11 @@ void uvm_gmem_add_evicted(uvm_va_space_t *va_space, NvU64 size);
 // Lock-free; callable from the eviction path.
 bool uvm_gmem_over_budget(uvm_va_space_t *va_space);
 
+// Return true if the va_space's tenant is at or below its protected floor
+// ("gmem.limit.low"), so it should be evicted only as a last resort. Lock-free;
+// callable from the eviction path.
+bool uvm_gmem_below_floor(uvm_va_space_t *va_space);
+
 struct uvm_va_space_struct
 {
     // Mask of gpus registered with the va space
@@ -235,6 +240,12 @@ struct uvm_va_space_struct
     // tenant group (grouped tenants count on the group instead). Monotonic;
     // sampled as a rate by the Sentry to detect a thrashing oversubscriber.
     atomic64_t gmem_evicted_bytes;
+
+    // Protected device-resident floor ("gmem.limit.low") for this va_space when
+    // it is not in a tenant group. A tenant at or below its floor is evicted only
+    // as a last resort, so its working set survives a neighbour's pressure. 0 =
+    // no floor. Set at UVM_SET_GMEM_LIMIT.
+    atomic64_t gmem_floor_bytes;
 
     // Semaphore protecting the state of the va space
     uvm_rw_semaphore_t lock;

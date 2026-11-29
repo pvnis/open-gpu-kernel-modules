@@ -1559,6 +1559,35 @@ static uvm_gpu_chunk_t *get_over_budget_allocated_chunk(uvm_pmm_gpu_t *pmm)
     return NULL;
 }
 
+// gVisor GPU memory overcommit: find the first allocated root chunk that can be
+// evicted without pushing a tenant below its protected floor ("gmem.limit.low"),
+// scanning oldest-first like get_first_allocated_chunk but skipping chunks whose
+// tenant is at/below its floor. Returns NULL when every evictable chunk belongs
+// to a tenant at/below its floor, in which case the caller falls back to the
+// plain global LRU -- so a floor is crossed only as a last resort. Chunks with no
+// tenant are never floor-protected. Caller holds list_lock.
+static uvm_gpu_chunk_t *get_above_floor_allocated_chunk(uvm_pmm_gpu_t *pmm)
+{
+    uvm_pmm_alloc_list_t alloc_list;
+
+    uvm_assert_spinlock_locked(&pmm->list_lock);
+
+    for (alloc_list = 0; alloc_list < UVM_PMM_ALLOC_LIST_COUNT; alloc_list++) {
+        uvm_gpu_chunk_t *chunk;
+
+        list_for_each_entry(chunk, &pmm->root_chunks.alloc_list[alloc_list], list) {
+            if (chunk->va_block) {
+                uvm_va_space_t *va_space = uvm_va_block_get_va_space_maybe_dead(chunk->va_block);
+                if (va_space && uvm_gmem_below_floor(va_space))
+                    continue;
+            }
+            return chunk;
+        }
+    }
+
+    return NULL;
+}
+
 static uvm_gpu_root_chunk_t *pick_root_chunk_to_evict(uvm_pmm_gpu_t *pmm)
 {
     uvm_gpu_chunk_t *chunk;
@@ -1588,6 +1617,12 @@ static uvm_gpu_root_chunk_t *pick_root_chunk_to_evict(uvm_pmm_gpu_t *pmm)
     // share. Falls through to the global LRU below when no tenant is over budget.
     if (!chunk)
         chunk = get_over_budget_allocated_chunk(pmm);
+
+    // gVisor overcommit: under device-wide pressure, protect each tenant's floor
+    // -- prefer a chunk that leaves every tenant at/above its floor before
+    // resorting to the global LRU below, which may cross a floor.
+    if (!chunk)
+        chunk = get_above_floor_allocated_chunk(pmm);
 
     // TODO: Bug 1765193: Move the chunks to the tail of the used list whenever
     // they get mapped.
