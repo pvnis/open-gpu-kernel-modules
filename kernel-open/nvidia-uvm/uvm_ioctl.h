@@ -973,6 +973,7 @@ typedef struct
     NvU64           floor          NV_ALIGN_BYTES(8); // IN  (protected floor "gmem.limit.low", bytes; a tenant at/below it is evicted only as a last resort; 0 = none)
     NvU64           residentBytes  NV_ALIGN_BYTES(8); // OUT (the group's current device-resident bytes)
     NvU64           evictedBytes   NV_ALIGN_BYTES(8); // OUT (the group's cumulative bytes evicted GPU->host; monotonic — a thrash signal when sampled as a rate)
+    NvU64           swappedBytes   NV_ALIGN_BYTES(8); // OUT (the group's bytes CURRENTLY paged GPU->host; live, decremented on fault-back and free — "working set on host right now")
     NV_STATUS       rmStatus;                         // OUT
 } UVM_SET_GMEM_LIMIT_PARAMS;
 

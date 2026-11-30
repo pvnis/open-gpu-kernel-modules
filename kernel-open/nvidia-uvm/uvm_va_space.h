@@ -199,6 +199,13 @@ void uvm_gmem_add_resident(uvm_va_space_t *va_space, NvS64 delta);
 // rate is oversubscribing and paging every access. Lock-free; eviction-path safe.
 void uvm_gmem_add_evicted(uvm_va_space_t *va_space, NvU64 size);
 
+// Adjust the va_space's tenant live swapped (currently-on-host) byte count (its group
+// if it has one, else the va_space itself). delta is signed: positive on eviction,
+// negative on fault-back and free, so it is the live on-host working set rather than a
+// cumulative total. Lets the Sentry distinguish a genuinely swapped-out tenant from
+// one holding reserved-but-untouched VA. Lock-free; eviction/fault/free-path safe.
+void uvm_gmem_add_swapped(uvm_va_space_t *va_space, NvS64 delta);
+
 // Return true if the va_space's tenant is over its device-resident cap ("gmem").
 // Lock-free; callable from the eviction path.
 bool uvm_gmem_over_budget(uvm_va_space_t *va_space);
@@ -240,6 +247,12 @@ struct uvm_va_space_struct
     // tenant group (grouped tenants count on the group instead). Monotonic;
     // sampled as a rate by the Sentry to detect a thrashing oversubscriber.
     atomic64_t gmem_evicted_bytes;
+
+    // Bytes CURRENTLY paged GPU->host for this va_space when it is not in a tenant
+    // group (grouped tenants count on the group instead): incremented on eviction,
+    // decremented on fault-back and free, so it is the live swapped working set
+    // rather than a cumulative total.
+    atomic64_t gmem_swapped_bytes;
 
     // Protected device-resident floor ("gmem.limit.low") for this va_space when
     // it is not in a tenant group. A tenant at or below its floor is evicted only

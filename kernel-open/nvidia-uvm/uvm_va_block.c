@@ -4839,16 +4839,39 @@ out:
     return status;
 }
 
+// Charge the change in a GPU state's evicted-mask population to the tenant's live
+// swapped (currently-on-host) counter. Pass the mask's weight captured BEFORE a set or
+// clear op; after the op the signed byte delta is added. Pages entering the evicted
+// mask are paged to host (+); pages leaving it (fault-back, free) are no longer on host
+// (-). So group->swapped tracks what is actually on the host right now, unlike the
+// cumulative evicted counter, which lets the Sentry avoid detaching a running tenant
+// whose working set is fully resident but whose reserved VA was once evicted.
+static void block_account_swapped_delta(uvm_va_block_t *va_block,
+                                        const uvm_page_mask_t *evicted_mask,
+                                        NvU32 weight_before)
+{
+    NvU32 weight_after = uvm_page_mask_weight(evicted_mask);
+
+    if (weight_after != weight_before)
+        uvm_gmem_add_swapped(uvm_va_block_get_va_space(va_block),
+                             ((NvS64)weight_after - (NvS64)weight_before) * (NvS64)PAGE_SIZE);
+}
+
 static void block_make_resident_clear_evicted(uvm_va_block_t *va_block,
                                               uvm_processor_id_t dst_id,
                                               uvm_page_mask_t *page_mask)
 {
     uvm_va_block_gpu_state_t *dst_gpu_state = uvm_va_block_gpu_state_get(va_block, dst_id);
+    NvU32 evicted_before;
 
     UVM_ASSERT(dst_gpu_state);
 
+    // Pages faulting back to the GPU leave the host: the drop in the evicted mask's
+    // population is bytes no longer swapped.
+    evicted_before = uvm_page_mask_weight(&dst_gpu_state->evicted);
     if (!uvm_page_mask_andnot(&dst_gpu_state->evicted, &dst_gpu_state->evicted, page_mask))
         uvm_processor_mask_clear(&va_block->evicted_gpus, dst_id);
+    block_account_swapped_delta(va_block, &dst_gpu_state->evicted, evicted_before);
 }
 
 static void block_make_resident_update_state(uvm_va_block_t *va_block,
@@ -4891,10 +4914,15 @@ static void block_make_resident_update_state(uvm_va_block_t *va_block,
         // Note that the destination is the CPU so this loop excludes it.
         for_each_gpu_id_in_mask(src_id, &va_block_context->make_resident.all_involved_processors) {
             uvm_va_block_gpu_state_t *src_gpu_state = uvm_va_block_gpu_state_get(va_block, src_id);
+            NvU32 evicted_before;
 
             UVM_ASSERT(src_gpu_state);
 
+            // Pages newly on the host: the rise in the evicted mask's population is the
+            // bytes just paged GPU->host for this tenant.
+            evicted_before = uvm_page_mask_weight(&src_gpu_state->evicted);
             uvm_page_mask_or(&src_gpu_state->evicted, &src_gpu_state->evicted, copy_mask);
+            block_account_swapped_delta(va_block, &src_gpu_state->evicted, evicted_before);
             uvm_processor_mask_set(&va_block->evicted_gpus, src_id);
         }
     }
@@ -9015,6 +9043,18 @@ static void block_destroy_gpu_state(uvm_va_block_t *block, uvm_va_block_context_
     block_gpu_unmap_phys_all_cpu_pages(block, gpu);
     uvm_processor_mask_clear(&block->evicted_gpus, id);
 
+    // This block's GPU state is being torn down; any pages it still had on the host
+    // (evicted) are freed with it, so remove them from the tenant's live swapped
+    // counter. Without this the counter would leak upward forever whenever a tenant
+    // frees memory that was once evicted -- the exact false-detach bug this counter
+    // fixes (a tenant reads swapped > 0 with nothing actually on host).
+    {
+        NvU32 evicted_weight = uvm_page_mask_weight(&gpu_state->evicted);
+
+        if (evicted_weight)
+            uvm_gmem_add_swapped(va_space, -(NvS64)evicted_weight * (NvS64)PAGE_SIZE);
+    }
+
     kmem_cache_free(g_uvm_va_block_gpu_state_cache, gpu_state);
     block->gpus[uvm_id_gpu_index(id)] = NULL;
 }
@@ -9526,11 +9566,15 @@ void uvm_va_block_munmap_region(uvm_va_block_t *va_block,
     // Release any remaining vidmem chunks in the given region.
     for_each_gpu_id(gpu_id) {
         uvm_va_block_gpu_state_t *gpu_state = uvm_va_block_gpu_state_get(va_block, gpu_id);
+        NvU32 evicted_before;
 
         if (!gpu_state)
             continue;
 
+        // Freeing (HMM munmap) these pages: any that were evicted leave the host.
+        evicted_before = uvm_page_mask_weight(&gpu_state->evicted);
         uvm_page_mask_region_clear(&gpu_state->evicted, region);
+        block_account_swapped_delta(va_block, &gpu_state->evicted, evicted_before);
         if (uvm_page_mask_empty(&gpu_state->evicted))
             uvm_processor_mask_clear(&va_block->evicted_gpus, gpu_id);
 
@@ -10536,6 +10580,8 @@ static void block_split_gpu(uvm_va_block_t *existing, uvm_va_block_t *new, uvm_g
         existing_gpu_state->activated_4k = false;
     }
 
+    // Splitting moves evicted pages between two blocks of the SAME va_space (tenant),
+    // so the tenant's total on-host bytes are conserved -- no group->swapped change.
     block_split_page_mask(&existing_gpu_state->evicted, existing_pages, &new_gpu_state->evicted, new_pages);
 }
 

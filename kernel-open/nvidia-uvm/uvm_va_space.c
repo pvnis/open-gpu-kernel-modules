@@ -269,6 +269,7 @@ NV_STATUS uvm_va_space_create(struct address_space *mapping, uvm_va_space_t **va
     atomic64_set(&va_space->gmem_resident_bytes, 0);
     atomic64_set(&va_space->gmem_limit_bytes, 0);
     atomic64_set(&va_space->gmem_evicted_bytes, 0);
+    atomic64_set(&va_space->gmem_swapped_bytes, 0);
     atomic64_set(&va_space->gmem_floor_bytes, 0);
 
     bitmap_zero(va_space->enabled_peers, UVM_MAX_UNIQUE_GPU_PAIRS);
@@ -2165,6 +2166,13 @@ struct gmem_group_struct
     // samples it as a rate to detect a thrashing oversubscriber (resident pinned
     // at the cap while this keeps climbing).
     atomic64_t evicted;
+    // Bytes CURRENTLY paged GPU->host for this tenant ("currently on host"), the live
+    // count of pages in the va_blocks' evicted masks: incremented when pages are
+    // evicted, decremented when they fault back or are freed. Unlike evicted (which is
+    // cumulative), this lets the Sentry tell a genuinely swapped-out tenant from one
+    // merely holding reserved-but-untouched VA, so it never detaches a running tenant
+    // whose working set is entirely resident.
+    atomic64_t swapped;
 };
 
 static LIST_HEAD(g_gmem_groups);
@@ -2190,6 +2198,7 @@ static gmem_group_t *gmem_group_lookup(NvU64 id)
         atomic64_set(&group->limit, 0);
         atomic64_set(&group->floor, 0);
         atomic64_set(&group->evicted, 0);
+        atomic64_set(&group->swapped, 0);
         list_add(&group->list, &g_gmem_groups);
     }
 
@@ -2216,6 +2225,20 @@ void uvm_gmem_add_evicted(uvm_va_space_t *va_space, NvU64 size)
         atomic64_add((NvS64)size, &group->evicted);
     else
         atomic64_add((NvS64)size, &va_space->gmem_evicted_bytes);
+}
+
+// Adjust the tenant's live swapped (currently-on-host) byte count. delta is signed:
+// positive when pages are evicted GPU->host, negative when they fault back or are
+// freed, so the counter tracks what is actually on the host right now rather than a
+// cumulative total.
+void uvm_gmem_add_swapped(uvm_va_space_t *va_space, NvS64 delta)
+{
+    gmem_group_t *group = va_space->gmem_group;
+
+    if (group)
+        atomic64_add(delta, &group->swapped);
+    else
+        atomic64_add(delta, &va_space->gmem_swapped_bytes);
 }
 
 bool uvm_gmem_over_budget(uvm_va_space_t *va_space)
@@ -2278,12 +2301,14 @@ NV_STATUS uvm_api_set_gmem_limit(UVM_SET_GMEM_LIMIT_PARAMS *params, struct file 
         atomic64_set(&group->floor, (long long)params->floor);
         params->residentBytes = (NvU64)atomic64_read(&group->resident);
         params->evictedBytes = (NvU64)atomic64_read(&group->evicted);
+        params->swappedBytes = (NvU64)atomic64_read(&group->swapped);
     }
     else {
         atomic64_set(&va_space->gmem_limit_bytes, (long long)params->limit);
         atomic64_set(&va_space->gmem_floor_bytes, (long long)params->floor);
         params->residentBytes = (NvU64)atomic64_read(&va_space->gmem_resident_bytes);
         params->evictedBytes = (NvU64)atomic64_read(&va_space->gmem_evicted_bytes);
+        params->swappedBytes = (NvU64)atomic64_read(&va_space->gmem_swapped_bytes);
     }
 
     return NV_OK;
