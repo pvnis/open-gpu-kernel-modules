@@ -2241,6 +2241,19 @@ void uvm_gmem_add_swapped(uvm_va_space_t *va_space, NvS64 delta)
         atomic64_add(delta, &va_space->gmem_swapped_bytes);
 }
 
+// Read a live counter (resident/swapped) for reporting, clamped to zero. These can
+// momentarily read below zero if an increment and its matching decrement land on
+// different counters -- e.g. a page evicted while the va_space was still standalone
+// (charged to va_space->gmem_swapped_bytes) then freed after it joined a group
+// (subtracted from group->swapped). Reported as an NvU64 a negative value would become
+// enormous and wrongly mark the tenant swapped-out, so never report below zero.
+static NvU64 gmem_read_nonneg(atomic64_t *counter)
+{
+    NvS64 v = atomic64_read(counter);
+
+    return (NvU64)(v < 0 ? 0 : v);
+}
+
 bool uvm_gmem_over_budget(uvm_va_space_t *va_space)
 {
     gmem_group_t *group = va_space->gmem_group;
@@ -2299,16 +2312,16 @@ NV_STATUS uvm_api_set_gmem_limit(UVM_SET_GMEM_LIMIT_PARAMS *params, struct file 
         va_space->gmem_group = group;
         atomic64_set(&group->limit, (long long)params->limit);
         atomic64_set(&group->floor, (long long)params->floor);
-        params->residentBytes = (NvU64)atomic64_read(&group->resident);
-        params->evictedBytes = (NvU64)atomic64_read(&group->evicted);
-        params->swappedBytes = (NvU64)atomic64_read(&group->swapped);
+        params->residentBytes = gmem_read_nonneg(&group->resident);
+        params->evictedBytes = (NvU64)atomic64_read(&group->evicted); // cumulative, never < 0
+        params->swappedBytes = gmem_read_nonneg(&group->swapped);
     }
     else {
         atomic64_set(&va_space->gmem_limit_bytes, (long long)params->limit);
         atomic64_set(&va_space->gmem_floor_bytes, (long long)params->floor);
-        params->residentBytes = (NvU64)atomic64_read(&va_space->gmem_resident_bytes);
-        params->evictedBytes = (NvU64)atomic64_read(&va_space->gmem_evicted_bytes);
-        params->swappedBytes = (NvU64)atomic64_read(&va_space->gmem_swapped_bytes);
+        params->residentBytes = gmem_read_nonneg(&va_space->gmem_resident_bytes);
+        params->evictedBytes = (NvU64)atomic64_read(&va_space->gmem_evicted_bytes); // cumulative
+        params->swappedBytes = gmem_read_nonneg(&va_space->gmem_swapped_bytes);
     }
 
     return NV_OK;
