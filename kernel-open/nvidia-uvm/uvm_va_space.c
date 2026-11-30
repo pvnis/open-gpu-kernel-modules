@@ -2288,43 +2288,72 @@ bool uvm_gmem_below_floor(uvm_va_space_t *va_space)
     return floor > 0 && resident <= floor;
 }
 
-// gVisor GPU memory overcommit: set the device-resident cap ("gmem") for this
-// va_space's tenant and report the tenant's current device-resident bytes. When
-// params->group is non-zero the va_space joins that tenant group, so all the
-// va_spaces of one sandbox share a resident total and cap; zero keeps the
+// gVisor GPU memory overcommit: shared core for UVM_SET_GMEM_LIMIT and its V2. Set the
+// device-resident cap ("gmem") and floor for this va_space's tenant and read back its
+// current residency. When group_id is non-zero the va_space joins that tenant group, so
+// all the va_spaces of one sandbox share a resident total and cap; zero keeps the
 // va_space standalone. The cap is consulted by the per-tenant eviction path
-// (uvm_pmm_gpu.c); a limit of 0 removes it.
-NV_STATUS uvm_api_set_gmem_limit(UVM_SET_GMEM_LIMIT_PARAMS *params, struct file *filp)
+// (uvm_pmm_gpu.c); a limit of 0 removes it. *swapped is filled only when non-NULL -- the
+// original 48-byte ioctl struct has no swappedBytes field.
+static NV_STATUS do_set_gmem_limit(uvm_va_space_t *va_space,
+                                   NvU64 limit,
+                                   NvU64 group_id,
+                                   NvU64 floor,
+                                   NvU64 *resident,
+                                   NvU64 *evicted,
+                                   NvU64 *swapped)
 {
-    uvm_va_space_t *va_space = uvm_va_space_get(filp);
-
     // A non-zero floor above the cap would leave a tenant simultaneously over its
     // cap and below its floor, which the over-budget evictor (gmem_drain_over_budget)
     // would then drain straight through the floor. Reject it so a set floor can
     // never exceed a set cap; a floor with no cap (limit 0) is allowed.
-    if (params->limit != 0 && params->floor > params->limit)
+    if (limit != 0 && floor > limit)
         return NV_ERR_INVALID_ARGUMENT;
 
-    if (params->group != 0) {
-        gmem_group_t *group = gmem_group_lookup(params->group);
+    if (group_id != 0) {
+        gmem_group_t *group = gmem_group_lookup(group_id);
         if (!group)
             return NV_ERR_NO_MEMORY;
         va_space->gmem_group = group;
-        atomic64_set(&group->limit, (long long)params->limit);
-        atomic64_set(&group->floor, (long long)params->floor);
-        params->residentBytes = gmem_read_nonneg(&group->resident);
-        params->evictedBytes = (NvU64)atomic64_read(&group->evicted); // cumulative, never < 0
-        params->swappedBytes = gmem_read_nonneg(&group->swapped);
+        atomic64_set(&group->limit, (long long)limit);
+        atomic64_set(&group->floor, (long long)floor);
+        *resident = gmem_read_nonneg(&group->resident);
+        *evicted = (NvU64)atomic64_read(&group->evicted); // cumulative, never < 0
+        if (swapped)
+            *swapped = gmem_read_nonneg(&group->swapped);
     }
     else {
-        atomic64_set(&va_space->gmem_limit_bytes, (long long)params->limit);
-        atomic64_set(&va_space->gmem_floor_bytes, (long long)params->floor);
-        params->residentBytes = gmem_read_nonneg(&va_space->gmem_resident_bytes);
-        params->evictedBytes = (NvU64)atomic64_read(&va_space->gmem_evicted_bytes); // cumulative
-        params->swappedBytes = gmem_read_nonneg(&va_space->gmem_swapped_bytes);
+        atomic64_set(&va_space->gmem_limit_bytes, (long long)limit);
+        atomic64_set(&va_space->gmem_floor_bytes, (long long)floor);
+        *resident = gmem_read_nonneg(&va_space->gmem_resident_bytes);
+        *evicted = (NvU64)atomic64_read(&va_space->gmem_evicted_bytes); // cumulative
+        if (swapped)
+            *swapped = gmem_read_nonneg(&va_space->gmem_swapped_bytes);
     }
 
     return NV_OK;
+}
+
+// The original 48-byte ioctl: sets the cap/floor and reports resident + cumulative
+// evicted bytes.
+NV_STATUS uvm_api_set_gmem_limit(UVM_SET_GMEM_LIMIT_PARAMS *params, struct file *filp)
+{
+    uvm_va_space_t *va_space = uvm_va_space_get(filp);
+
+    return do_set_gmem_limit(va_space, params->limit, params->group, params->floor,
+                             &params->residentBytes, &params->evictedBytes, NULL);
+}
+
+// As uvm_api_set_gmem_limit, but also reports swappedBytes (the tenant's currently-on-
+// host bytes, live). A separate ioctl number, and a separate 56-byte struct, so an older
+// client built against the 48-byte struct is never overrun -- the command it issues
+// routes to the 48-byte handler above.
+NV_STATUS uvm_api_set_gmem_limit_v2(UVM_SET_GMEM_LIMIT_V2_PARAMS *params, struct file *filp)
+{
+    uvm_va_space_t *va_space = uvm_va_space_get(filp);
+
+    return do_set_gmem_limit(va_space, params->limit, params->group, params->floor,
+                             &params->residentBytes, &params->evictedBytes, &params->swappedBytes);
 }
 
 NV_STATUS uvm_test_flush_deferred_work(UVM_TEST_FLUSH_DEFERRED_WORK_PARAMS *params, struct file *filp)
