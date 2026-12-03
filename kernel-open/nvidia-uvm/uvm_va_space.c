@@ -2207,6 +2207,24 @@ out:
     return group;
 }
 
+// Look up a group WITHOUT creating it, for read-only callers; NULL if absent. Unlike
+// gmem_group_lookup this never grows the registry, so a daemon probing an id that
+// never enrolled does not leave a permanent zeroed group behind.
+static gmem_group_t *gmem_group_find(NvU64 id)
+{
+    gmem_group_t *group;
+
+    mutex_lock(&g_gmem_groups_lock);
+    list_for_each_entry(group, &g_gmem_groups, list) {
+        if (group->id == id)
+            goto out;
+    }
+    group = NULL;
+out:
+    mutex_unlock(&g_gmem_groups_lock);
+    return group;
+}
+
 void uvm_gmem_add_resident(uvm_va_space_t *va_space, NvS64 delta)
 {
     gmem_group_t *group = va_space->gmem_group;
@@ -2278,8 +2296,9 @@ NV_STATUS uvm_gmem_ctl_set(NvU64 id, NvU64 limit, NvU64 floor)
     return NV_OK;
 }
 
-// Read a group's cap/floor and live counters. get-or-creates (an unknown id reads back
-// zeros); the daemon reads ids it learned from a Hello or from uvm_gmem_ctl_list.
+// Read a group's cap/floor and live counters. Returns NV_ERR_OBJECT_NOT_FOUND for an
+// id with no live group (never-enrolled or already-gone), so the daemon just skips it
+// that tick rather than conjuring a permanent empty group.
 NV_STATUS uvm_gmem_ctl_read(NvU64 id,
                             NvU64 *limit,
                             NvU64 *floor,
@@ -2287,10 +2306,11 @@ NV_STATUS uvm_gmem_ctl_read(NvU64 id,
                             NvU64 *evicted,
                             NvU64 *swapped)
 {
-    gmem_group_t *group = gmem_group_lookup(id);
+    // Non-creating: reading an id that never enrolled must not grow the registry.
+    gmem_group_t *group = gmem_group_find(id);
 
     if (!group)
-        return NV_ERR_NO_MEMORY;
+        return NV_ERR_OBJECT_NOT_FOUND;
 
     *limit = (NvU64)atomic64_read(&group->limit);
     *floor = (NvU64)atomic64_read(&group->floor);

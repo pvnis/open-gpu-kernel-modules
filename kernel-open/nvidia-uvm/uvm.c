@@ -1167,6 +1167,10 @@ static void uvm_chardev_exit(void)
 static dev_t       g_gmemctl_dev;
 static struct cdev g_gmemctl_cdev;
 
+// Hard cap on a single LIST request's kernel allocation (root-only device; pure DoS
+// hygiene). 64Ki group ids = 512 KiB; real tenant counts are tiny.
+#define UVM_GMEMCTL_LIST_MAX 65536u
+
 static int uvm_gmemctl_open(struct inode *inode, struct file *filp)
 {
     (void)inode;
@@ -1209,6 +1213,8 @@ static long uvm_gmemctl_ioctl(struct file *filp, unsigned int cmd, unsigned long
         NvU32 count = 0;
         if (copy_from_user(&p, uarg, sizeof(p)))
             return -EFAULT;
+        if (p.max > UVM_GMEMCTL_LIST_MAX)
+            p.max = UVM_GMEMCTL_LIST_MAX;
         if (p.max) {
             ids = uvm_kvmalloc((size_t)p.max * sizeof(NvU64));
             if (!ids)

@@ -56,6 +56,13 @@ typedef struct
     NvU32     pad1;
 } UVM_GMEMCTL_LIST_GROUPS_PARAMS;       // 48 bytes
 
+// Pin the wire layout: these sizes are the contract with the Rust DevGmemctl, and
+// must be identical for 32- and 64-bit callers since compat_ioctl reuses the 64-bit
+// handler (all fields are fixed-width NvU32/NvU64, so they are).
+_Static_assert(sizeof(UVM_GMEMCTL_SET_GROUP_LIMIT_PARAMS) == 72, "gmemctl SET params must be 72 bytes");
+_Static_assert(sizeof(UVM_GMEMCTL_READ_GROUP_PARAMS) == 80, "gmemctl READ params must be 80 bytes");
+_Static_assert(sizeof(UVM_GMEMCTL_LIST_GROUPS_PARAMS) == 48, "gmemctl LIST params must be 48 bytes");
+
 #define UVM_GMEMCTL_SET_GROUP_LIMIT _IOWR(UVM_GMEMCTL_MAGIC, 1, UVM_GMEMCTL_SET_GROUP_LIMIT_PARAMS)
 #define UVM_GMEMCTL_READ_GROUP      _IOWR(UVM_GMEMCTL_MAGIC, 2, UVM_GMEMCTL_READ_GROUP_PARAMS)
 #define UVM_GMEMCTL_LIST_GROUPS     _IOWR(UVM_GMEMCTL_MAGIC, 3, UVM_GMEMCTL_LIST_GROUPS_PARAMS)
