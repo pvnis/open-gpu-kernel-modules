@@ -1192,7 +1192,12 @@ static long uvm_gmemctl_ioctl(struct file *filp, unsigned int cmd, unsigned long
         UVM_GMEMCTL_SET_GROUP_LIMIT_PARAMS p;
         if (copy_from_user(&p, uarg, sizeof(p)))
             return -EFAULT;
-        p.rmStatus = uvm_gmem_ctl_set(p.groupId, p.limit, p.floor);
+        if (p.abiVersion != UVM_GMEMCTL_ABI_V1)
+            p.rmStatus = NV_ERR_NOT_SUPPORTED;
+        else if (p.reserved[0] || p.reserved[1] || p.reserved[2] || p.reserved[3])
+            p.rmStatus = NV_ERR_INVALID_ARGUMENT;
+        else
+            p.rmStatus = uvm_gmem_ctl_set(p.groupId, p.limit, p.floor);
         if (copy_to_user(uarg, &p, sizeof(p)))
             return -EFAULT;
         return 0;
@@ -1201,8 +1206,13 @@ static long uvm_gmemctl_ioctl(struct file *filp, unsigned int cmd, unsigned long
         UVM_GMEMCTL_READ_GROUP_PARAMS p;
         if (copy_from_user(&p, uarg, sizeof(p)))
             return -EFAULT;
-        p.rmStatus = uvm_gmem_ctl_read(p.groupId, &p.limit, &p.floor,
-                                       &p.resident, &p.evicted, &p.swapped);
+        if (p.abiVersion != UVM_GMEMCTL_ABI_V1)
+            p.rmStatus = NV_ERR_NOT_SUPPORTED;
+        else if (p.reserved[0] || p.reserved[1])
+            p.rmStatus = NV_ERR_INVALID_ARGUMENT;
+        else
+            p.rmStatus = uvm_gmem_ctl_read(p.groupId, &p.limit, &p.floor,
+                                           &p.resident, &p.evicted, &p.swapped);
         if (copy_to_user(uarg, &p, sizeof(p)))
             return -EFAULT;
         return 0;
@@ -1213,6 +1223,14 @@ static long uvm_gmemctl_ioctl(struct file *filp, unsigned int cmd, unsigned long
         NvU32 count = 0;
         if (copy_from_user(&p, uarg, sizeof(p)))
             return -EFAULT;
+        if (p.abiVersion != UVM_GMEMCTL_ABI_V1 || p.reserved[0] || p.reserved[1]) {
+            p.count = 0;
+            p.rmStatus = (p.abiVersion != UVM_GMEMCTL_ABI_V1) ?
+                         NV_ERR_NOT_SUPPORTED : NV_ERR_INVALID_ARGUMENT;
+            if (copy_to_user(uarg, &p, sizeof(p)))
+                return -EFAULT;
+            return 0;
+        }
         if (p.max > UVM_GMEMCTL_LIST_MAX)
             p.max = UVM_GMEMCTL_LIST_MAX;
         if (p.max) {
