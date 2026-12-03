@@ -2254,6 +2254,73 @@ static NvU64 gmem_read_nonneg(atomic64_t *counter)
     return (NvU64)(v < 0 ? 0 : v);
 }
 
+// --- ADR-0001 P1: node-level control of a gmem group BY ID, with no va_space. ---
+// The gpucpd daemon (root, through /dev/nvidia-uvm-gmemctl in uvm.c) calls these to
+// cap and read any tenant group centrally. Unlike do_set_gmem_limit they never touch
+// a va_space (there is none host-side) -- they operate only on the shared group.
+
+// Set a group's residency cap + floor (bytes). limit 0 = uncapped. get-or-creates the
+// group, so the daemon may cap a tenant before its sandbox enrolls into the same id.
+NV_STATUS uvm_gmem_ctl_set(NvU64 id, NvU64 limit, NvU64 floor)
+{
+    gmem_group_t *group;
+
+    if (limit != 0 && floor > limit)
+        return NV_ERR_INVALID_ARGUMENT;
+
+    group = gmem_group_lookup(id);
+    if (!group)
+        return NV_ERR_NO_MEMORY;
+
+    atomic64_set(&group->limit, (long long)limit);
+    atomic64_set(&group->floor, (long long)floor);
+
+    return NV_OK;
+}
+
+// Read a group's cap/floor and live counters. get-or-creates (an unknown id reads back
+// zeros); the daemon reads ids it learned from a Hello or from uvm_gmem_ctl_list.
+NV_STATUS uvm_gmem_ctl_read(NvU64 id,
+                            NvU64 *limit,
+                            NvU64 *floor,
+                            NvU64 *resident,
+                            NvU64 *evicted,
+                            NvU64 *swapped)
+{
+    gmem_group_t *group = gmem_group_lookup(id);
+
+    if (!group)
+        return NV_ERR_NO_MEMORY;
+
+    *limit = (NvU64)atomic64_read(&group->limit);
+    *floor = (NvU64)atomic64_read(&group->floor);
+    *resident = gmem_read_nonneg(&group->resident);
+    *evicted = (NvU64)atomic64_read(&group->evicted); // cumulative, never < 0
+    *swapped = gmem_read_nonneg(&group->swapped);
+
+    return NV_OK;
+}
+
+// Fill up to max ids into the kernel buffer out_ids; *out_count is the true total so a
+// caller that under-sized its buffer can retry. Takes the registry lock directly.
+NV_STATUS uvm_gmem_ctl_list(NvU64 *out_ids, NvU32 max, NvU32 *out_count)
+{
+    gmem_group_t *group;
+    NvU32 n = 0;
+
+    mutex_lock(&g_gmem_groups_lock);
+    list_for_each_entry(group, &g_gmem_groups, list) {
+        if (n < max)
+            out_ids[n] = group->id;
+        n++;
+    }
+    mutex_unlock(&g_gmem_groups_lock);
+
+    *out_count = n;
+
+    return NV_OK;
+}
+
 bool uvm_gmem_over_budget(uvm_va_space_t *va_space)
 {
     gmem_group_t *group = va_space->gmem_group;

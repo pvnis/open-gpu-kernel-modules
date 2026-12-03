@@ -215,6 +215,13 @@ bool uvm_gmem_over_budget(uvm_va_space_t *va_space);
 // callable from the eviction path.
 bool uvm_gmem_below_floor(uvm_va_space_t *va_space);
 
+// ADR-0001 P1: node-level control of a gmem group BY ID (no va_space), used by the
+// /dev/nvidia-uvm-gmemctl device (uvm.c) on behalf of the gpucpd daemon.
+NV_STATUS uvm_gmem_ctl_set(NvU64 id, NvU64 limit, NvU64 floor);
+NV_STATUS uvm_gmem_ctl_read(NvU64 id, NvU64 *limit, NvU64 *floor,
+                            NvU64 *resident, NvU64 *evicted, NvU64 *swapped);
+NV_STATUS uvm_gmem_ctl_list(NvU64 *out_ids, NvU32 max, NvU32 *out_count);
+
 struct uvm_va_space_struct
 {
     // Mask of gpus registered with the va space

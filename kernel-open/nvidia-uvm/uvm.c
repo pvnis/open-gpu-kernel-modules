@@ -39,6 +39,7 @@
 #include "uvm_mem.h"
 #include "uvm_kvmalloc.h"
 #include "uvm_test_file.h"
+#include "uvm_gmemctl.h"
 
 #define NVIDIA_UVM_DEVICE_NAME          "nvidia-uvm"
 
@@ -1158,10 +1159,125 @@ static void uvm_chardev_exit(void)
     unregister_chrdev_region(g_uvm_base_dev, NVIDIA_UVM_NUM_MINOR_DEVICES);
 }
 
+// --- ADR-0001 P1: /dev/nvidia-uvm-gmemctl, the node-level gmem control device. ---
+// A separate char device (NOT the UVM fast path) opened only by root / the gpucpd
+// daemon; CAP_SYS_ADMIN-gated so a sandbox can never reach it. Its ioctls operate on
+// gmem groups BY ID (uvm_gmem_ctl_* in uvm_va_space.c) and need no va_space.
+
+static dev_t       g_gmemctl_dev;
+static struct cdev g_gmemctl_cdev;
+
+static int uvm_gmemctl_open(struct inode *inode, struct file *filp)
+{
+    (void)inode;
+    (void)filp;
+    // The isolation boundary: only a CAP_SYS_ADMIN opener (the daemon) gets in.
+    if (!capable(CAP_SYS_ADMIN))
+        return -EPERM;
+    return 0;
+}
+
+static long uvm_gmemctl_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+{
+    void __user *uarg = (void __user *)arg;
+
+    (void)filp;
+
+    switch (cmd) {
+    case UVM_GMEMCTL_SET_GROUP_LIMIT: {
+        UVM_GMEMCTL_SET_GROUP_LIMIT_PARAMS p;
+        if (copy_from_user(&p, uarg, sizeof(p)))
+            return -EFAULT;
+        p.rmStatus = uvm_gmem_ctl_set(p.groupId, p.limit, p.floor);
+        if (copy_to_user(uarg, &p, sizeof(p)))
+            return -EFAULT;
+        return 0;
+    }
+    case UVM_GMEMCTL_READ_GROUP: {
+        UVM_GMEMCTL_READ_GROUP_PARAMS p;
+        if (copy_from_user(&p, uarg, sizeof(p)))
+            return -EFAULT;
+        p.rmStatus = uvm_gmem_ctl_read(p.groupId, &p.limit, &p.floor,
+                                       &p.resident, &p.evicted, &p.swapped);
+        if (copy_to_user(uarg, &p, sizeof(p)))
+            return -EFAULT;
+        return 0;
+    }
+    case UVM_GMEMCTL_LIST_GROUPS: {
+        UVM_GMEMCTL_LIST_GROUPS_PARAMS p;
+        NvU64 *ids = NULL;
+        NvU32 count = 0;
+        if (copy_from_user(&p, uarg, sizeof(p)))
+            return -EFAULT;
+        if (p.max) {
+            ids = uvm_kvmalloc((size_t)p.max * sizeof(NvU64));
+            if (!ids)
+                return -ENOMEM;
+        }
+        p.rmStatus = uvm_gmem_ctl_list(ids, p.max, &count);
+        if (ids && p.idsUserPtr && count &&
+            copy_to_user((void __user *)p.idsUserPtr, ids,
+                         (size_t)min(count, p.max) * sizeof(NvU64))) {
+            uvm_kvfree(ids);
+            return -EFAULT;
+        }
+        uvm_kvfree(ids);
+        p.count = count;
+        if (copy_to_user(uarg, &p, sizeof(p)))
+            return -EFAULT;
+        return 0;
+    }
+    default:
+        return -ENOTTY;
+    }
+}
+
+static const struct file_operations uvm_gmemctl_fops =
+{
+    .open            = uvm_gmemctl_open,
+    .unlocked_ioctl  = uvm_gmemctl_ioctl,
+#if NVCPU_IS_X86_64
+    .compat_ioctl    = uvm_gmemctl_ioctl,
+#endif
+    .owner           = THIS_MODULE,
+};
+
+static int uvm_gmemctl_create(void)
+{
+    int ret = alloc_chrdev_region(&g_gmemctl_dev, 0, 1, "nvidia-uvm-gmemctl");
+    if (ret != 0) {
+        UVM_ERR_PRINT("gmemctl alloc_chrdev_region failed: %d\n", ret);
+        return ret;
+    }
+
+    cdev_init(&g_gmemctl_cdev, &uvm_gmemctl_fops);
+    g_gmemctl_cdev.owner = THIS_MODULE;
+
+    ret = cdev_add(&g_gmemctl_cdev, g_gmemctl_dev, 1);
+    if (ret != 0) {
+        UVM_ERR_PRINT("gmemctl cdev_add failed: %d\n", ret);
+        unregister_chrdev_region(g_gmemctl_dev, 1);
+        return ret;
+    }
+
+    // No device node is auto-created; create it root-only, e.g.
+    //   mknod /dev/nvidia-uvm-gmemctl c <major> 0 && chmod 600 /dev/nvidia-uvm-gmemctl
+    UVM_INFO_PRINT("nvidia-uvm-gmemctl: major %u minor 0 (mknod c <major> 0, root 0600)\n",
+                   MAJOR(g_gmemctl_dev));
+    return 0;
+}
+
+static void uvm_gmemctl_exit(void)
+{
+    cdev_del(&g_gmemctl_cdev);
+    unregister_chrdev_region(g_gmemctl_dev, 1);
+}
+
 static int uvm_init(void)
 {
     bool initialized_globals = false;
     bool added_device = false;
+    bool added_gmemctl = false;
     int ret;
 
     NV_STATUS status = uvm_global_init();
@@ -1179,6 +1295,13 @@ static int uvm_init(void)
     }
     added_device = true;
 
+    ret = uvm_gmemctl_create();
+    if (ret != 0) {
+        UVM_ERR_PRINT("uvm_gmemctl_create failed: %d\n", ret);
+        goto error;
+    }
+    added_gmemctl = true;
+
     ret = uvm_tools_init(g_uvm_base_dev);
     if (ret != 0) {
         UVM_ERR_PRINT("uvm_tools_init() failed: %d\n", ret);
@@ -1191,6 +1314,9 @@ static int uvm_init(void)
     return 0;
 
 error:
+    if (added_gmemctl)
+        uvm_gmemctl_exit();
+
     if (added_device)
         uvm_chardev_exit();
 
@@ -1210,6 +1336,7 @@ static int __init uvm_init_entry(void)
 static void uvm_exit(void)
 {
     uvm_tools_exit();
+    uvm_gmemctl_exit();
     uvm_chardev_exit();
 
     uvm_global_exit();
