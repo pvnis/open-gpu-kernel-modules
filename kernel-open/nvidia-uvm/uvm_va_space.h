@@ -221,6 +221,14 @@ NV_STATUS uvm_gmem_ctl_set(NvU64 id, NvU64 limit, NvU64 floor);
 NV_STATUS uvm_gmem_ctl_read(NvU64 id, NvU64 *limit, NvU64 *floor,
                             NvU64 *resident, NvU64 *evicted, NvU64 *swapped);
 NV_STATUS uvm_gmem_ctl_list(NvU64 *out_ids, NvU32 max, NvU32 *out_count);
+NV_STATUS uvm_gmem_ctl_forget(NvU64 id);
+
+// Drop a va_space's membership of its gmem group at the end of its teardown,
+// freeing the group with its last member.
+void uvm_gmem_va_space_release(uvm_va_space_t *va_space);
+
+// Free the gmem groups left at module unload (ones that never had a member).
+void uvm_gmem_groups_exit(void);
 
 struct uvm_va_space_struct
 {

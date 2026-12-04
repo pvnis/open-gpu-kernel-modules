@@ -1251,6 +1251,20 @@ static long uvm_gmemctl_ioctl(struct file *filp, unsigned int cmd, unsigned long
             return -EFAULT;
         return 0;
     }
+    case UVM_GMEMCTL_FORGET_GROUP: {
+        UVM_GMEMCTL_FORGET_GROUP_PARAMS p;
+        if (copy_from_user(&p, uarg, sizeof(p)))
+            return -EFAULT;
+        if (p.abiVersion != UVM_GMEMCTL_ABI_V1)
+            p.rmStatus = NV_ERR_NOT_SUPPORTED;
+        else if (p.reserved[0] || p.reserved[1] || p.reserved[2])
+            p.rmStatus = NV_ERR_INVALID_ARGUMENT;
+        else
+            p.rmStatus = uvm_gmem_ctl_forget(p.groupId);
+        if (copy_to_user(uarg, &p, sizeof(p)))
+            return -EFAULT;
+        return 0;
+    }
     default:
         return -ENOTTY;
     }
@@ -1362,6 +1376,7 @@ static void uvm_exit(void)
     uvm_tools_exit();
     uvm_gmemctl_exit();
     uvm_chardev_exit();
+    uvm_gmem_groups_exit();
 
     uvm_global_exit();
 

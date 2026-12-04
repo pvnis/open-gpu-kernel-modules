@@ -687,6 +687,10 @@ void uvm_va_space_destroy(uvm_va_space_t *va_space)
 
     uvm_mutex_unlock(&g_uvm_global.global_lock);
 
+    // Last, with every block and chunk of this va_space gone: nothing can follow
+    // its gmem_group pointer any more, so the group may be freed.
+    uvm_gmem_va_space_release(va_space);
+
     uvm_kvfree(va_space->mapping);
     uvm_kvfree(va_space);
 }
@@ -2150,13 +2154,26 @@ error:
 // of one sandbox (each of its processes opens its own UVM fd) so their device
 // residency is capped and accounted as one, defeating the packing attack where a
 // tenant forks processes to multiply its per-va_space protection. Groups are
-// looked up by a Sentry-assigned id and, for simplicity, are never freed: one
-// small struct per unique sandbox over the machine's uptime, a bounded leak.
-// (Refcounted teardown is a straightforward follow-up.)
+// looked up by a Sentry-assigned id.
+//
+// Lifetime: a group counts the va_spaces enrolled in it (members). When the last
+// one is destroyed the group is freed, so a sandbox's group goes away with its
+// last GPU process and nobody has to ask. A group that never had a member --
+// created by the gpucpd daemon through /dev/nvidia-uvm-gmemctl to cap a tenant
+// before it enrolls -- lives until it gets one and loses it, or until the daemon
+// forgets it (uvm_gmem_ctl_forget).
+//
+// The hot paths (uvm_gmem_add_*, uvm_gmem_over_budget, the evictor) follow
+// va_space->gmem_group without the registry lock. That is safe because a group is
+// freed only once no va_space points at it: the last member drops its reference
+// at the very end of va_space teardown, after all of its blocks and chunks are
+// gone, at the same point the va_space itself is freed.
 struct gmem_group_struct
 {
     struct list_head list;
     NvU64 id;
+    // va_spaces enrolled in this group. Protected by g_gmem_groups_lock.
+    NvU32 members;
     atomic64_t resident;
     atomic64_t limit;
     // Protected device-resident floor ("gmem.limit.low"): a tenant at/below it is
@@ -2176,20 +2193,35 @@ struct gmem_group_struct
 };
 
 static LIST_HEAD(g_gmem_groups);
-// Plain leaf mutex, outside UVM's lock-ordering framework: held only briefly to
-// look up or create a group in the registry, never nested under a UVM lock.
+// Plain leaf mutex, outside UVM's lock-ordering framework: guards the registry,
+// every group's members count, and every access to a group by id (so a group
+// cannot be freed under a caller that found it by id). Never nested under a UVM
+// lock.
 static DEFINE_MUTEX(g_gmem_groups_lock);
 
-static gmem_group_t *gmem_group_lookup(NvU64 id)
+// Find a group by id; NULL if absent. Never creates one, so a daemon probing an id
+// that never enrolled does not leave an empty group behind. Caller holds
+// g_gmem_groups_lock and must not use the result after dropping it.
+static gmem_group_t *gmem_group_find_locked(NvU64 id)
 {
     gmem_group_t *group;
 
-    mutex_lock(&g_gmem_groups_lock);
-
+    UVM_ASSERT(mutex_is_locked(&g_gmem_groups_lock));
     list_for_each_entry(group, &g_gmem_groups, list) {
         if (group->id == id)
-            goto out;
+            return group;
     }
+    return NULL;
+}
+
+// Find a group by id, creating an empty one if absent; NULL only on allocation
+// failure. Caller holds g_gmem_groups_lock.
+static gmem_group_t *gmem_group_lookup_locked(NvU64 id)
+{
+    gmem_group_t *group = gmem_group_find_locked(id);
+
+    if (group)
+        return group;
 
     group = uvm_kvmalloc_zero(sizeof(*group));
     if (group) {
@@ -2201,28 +2233,47 @@ static gmem_group_t *gmem_group_lookup(NvU64 id)
         atomic64_set(&group->swapped, 0);
         list_add(&group->list, &g_gmem_groups);
     }
-
-out:
-    mutex_unlock(&g_gmem_groups_lock);
     return group;
 }
 
-// Look up a group WITHOUT creating it, for read-only callers; NULL if absent. Unlike
-// gmem_group_lookup this never grows the registry, so a daemon probing an id that
-// never enrolled does not leave a permanent zeroed group behind.
-static gmem_group_t *gmem_group_find(NvU64 id)
+static void gmem_group_free_locked(gmem_group_t *group)
 {
-    gmem_group_t *group;
+    UVM_ASSERT(mutex_is_locked(&g_gmem_groups_lock));
+    UVM_ASSERT(group->members == 0);
+    list_del(&group->list);
+    uvm_kvfree(group);
+}
+
+// Drop a va_space's membership of its group, freeing the group if it was the last
+// member. Called once, at the end of va_space teardown (see gmem_group_struct).
+void uvm_gmem_va_space_release(uvm_va_space_t *va_space)
+{
+    gmem_group_t *group = va_space->gmem_group;
+
+    if (!group)
+        return;
 
     mutex_lock(&g_gmem_groups_lock);
-    list_for_each_entry(group, &g_gmem_groups, list) {
-        if (group->id == id)
-            goto out;
-    }
-    group = NULL;
-out:
+    va_space->gmem_group = NULL;
+    UVM_ASSERT(group->members > 0);
+    if (--group->members == 0)
+        gmem_group_free_locked(group);
     mutex_unlock(&g_gmem_groups_lock);
-    return group;
+}
+
+// Free every group left at module unload. By then every va_space is gone, so
+// these are groups the daemon created that never gained a member.
+void uvm_gmem_groups_exit(void)
+{
+    gmem_group_t *group, *next;
+
+    mutex_lock(&g_gmem_groups_lock);
+    list_for_each_entry_safe(group, next, &g_gmem_groups, list) {
+        UVM_ASSERT(group->members == 0);
+        list_del(&group->list);
+        uvm_kvfree(group);
+    }
+    mutex_unlock(&g_gmem_groups_lock);
 }
 
 void uvm_gmem_add_resident(uvm_va_space_t *va_space, NvS64 delta)
@@ -2286,14 +2337,15 @@ NV_STATUS uvm_gmem_ctl_set(NvU64 id, NvU64 limit, NvU64 floor)
     if (limit != 0 && floor > limit)
         return NV_ERR_INVALID_ARGUMENT;
 
-    group = gmem_group_lookup(id);
-    if (!group)
-        return NV_ERR_NO_MEMORY;
+    mutex_lock(&g_gmem_groups_lock);
+    group = gmem_group_lookup_locked(id);
+    if (group) {
+        atomic64_set(&group->limit, (long long)limit);
+        atomic64_set(&group->floor, (long long)floor);
+    }
+    mutex_unlock(&g_gmem_groups_lock);
 
-    atomic64_set(&group->limit, (long long)limit);
-    atomic64_set(&group->floor, (long long)floor);
-
-    return NV_OK;
+    return group ? NV_OK : NV_ERR_NO_MEMORY;
 }
 
 // Read a group's cap/floor and live counters. Returns NV_ERR_OBJECT_NOT_FOUND for an
@@ -2306,19 +2358,47 @@ NV_STATUS uvm_gmem_ctl_read(NvU64 id,
                             NvU64 *evicted,
                             NvU64 *swapped)
 {
+    gmem_group_t *group;
+
     // Non-creating: reading an id that never enrolled must not grow the registry.
-    gmem_group_t *group = gmem_group_find(id);
+    mutex_lock(&g_gmem_groups_lock);
+    group = gmem_group_find_locked(id);
+    if (group) {
+        *limit = (NvU64)atomic64_read(&group->limit);
+        *floor = (NvU64)atomic64_read(&group->floor);
+        *resident = gmem_read_nonneg(&group->resident);
+        *evicted = (NvU64)atomic64_read(&group->evicted); // cumulative, never < 0
+        *swapped = gmem_read_nonneg(&group->swapped);
+    }
+    mutex_unlock(&g_gmem_groups_lock);
 
-    if (!group)
-        return NV_ERR_OBJECT_NOT_FOUND;
+    return group ? NV_OK : NV_ERR_OBJECT_NOT_FOUND;
+}
 
-    *limit = (NvU64)atomic64_read(&group->limit);
-    *floor = (NvU64)atomic64_read(&group->floor);
-    *resident = gmem_read_nonneg(&group->resident);
-    *evicted = (NvU64)atomic64_read(&group->evicted); // cumulative, never < 0
-    *swapped = gmem_read_nonneg(&group->swapped);
+// Free a group that has no members: one the daemon created to pre-cap a tenant that
+// never arrived. NV_ERR_OBJECT_NOT_FOUND if there is no such group (including one
+// already freed with its last member), NV_ERR_IN_USE if a va_space is still enrolled
+// -- a live tenant's group goes away on its own when its last process does.
+NV_STATUS uvm_gmem_ctl_forget(NvU64 id)
+{
+    gmem_group_t *group;
+    NV_STATUS status;
 
-    return NV_OK;
+    mutex_lock(&g_gmem_groups_lock);
+    group = gmem_group_find_locked(id);
+    if (!group) {
+        status = NV_ERR_OBJECT_NOT_FOUND;
+    }
+    else if (group->members > 0) {
+        status = NV_ERR_IN_USE;
+    }
+    else {
+        gmem_group_free_locked(group);
+        status = NV_OK;
+    }
+    mutex_unlock(&g_gmem_groups_lock);
+
+    return status;
 }
 
 // Fill up to max ids into the kernel buffer out_ids; *out_count is the true total so a
@@ -2398,16 +2478,32 @@ static NV_STATUS do_set_gmem_limit(uvm_va_space_t *va_space,
         return NV_ERR_INVALID_ARGUMENT;
 
     if (group_id != 0) {
-        gmem_group_t *group = gmem_group_lookup(group_id);
-        if (!group)
+        gmem_group_t *group;
+
+        mutex_lock(&g_gmem_groups_lock);
+        group = gmem_group_lookup_locked(group_id);
+        if (!group) {
+            mutex_unlock(&g_gmem_groups_lock);
             return NV_ERR_NO_MEMORY;
-        va_space->gmem_group = group;
+        }
+        if (va_space->gmem_group != group) {
+            // Moving to another group drops the old membership but never frees the
+            // old group here: a hot path may have loaded the old pointer just
+            // before the switch. A group left with no members this way is freed by
+            // the daemon's forget. Sandboxes always enroll under one id, so this
+            // does not arise in practice.
+            if (va_space->gmem_group)
+                va_space->gmem_group->members--;
+            group->members++;
+            va_space->gmem_group = group;
+        }
         atomic64_set(&group->limit, (long long)limit);
         atomic64_set(&group->floor, (long long)floor);
         *resident = gmem_read_nonneg(&group->resident);
         *evicted = (NvU64)atomic64_read(&group->evicted); // cumulative, never < 0
         if (swapped)
             *swapped = gmem_read_nonneg(&group->swapped);
+        mutex_unlock(&g_gmem_groups_lock);
     }
     else {
         atomic64_set(&va_space->gmem_limit_bytes, (long long)limit);
